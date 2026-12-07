@@ -16,15 +16,20 @@ import torch
 import torch.nn as nn
 
 from tap_mini_sam import (
+    ACCEL_MODES,
+    AccelerationSession,
+    M_MAX_SLOTS,
     MaskFeatureFiLM,
     MiniSAMHead,
     MoEQueryFusion,
     PointPostHead,
     SharedTAPIRRunner,
     TAPNativeMiniSAM,
+    batched_assemble_memory,
     competitive_mask_softmax,
     load_checkpoint,
 )
+from tap_mini_sam.benchmark_speed import compare_tracker_traces
 from tap_mini_sam.data import discover_real_windows, get_default_data_path
 from tap_mini_sam.eval_sim import evaluate_single_relock_clip
 from tap_mini_sam.metrics import (
@@ -537,9 +542,67 @@ class TestTAPMiniSAM(unittest.TestCase):
         self.assertLess(clip_sum["joint_clip_strict_acc"], 1.0)
         self.assertIn("overall", rep)
 
+    def test_lossless_acceleration_session_equivalence(self) -> None:
+        self.assertEqual(ACCEL_MODES, ("none", "eager_fast", "cudagraph", "compile", "compile_cudagraph"))
+        with tempfile.TemporaryDirectory() as tmp:
+            frames = []
+            preloaded = []
+            for i in range(5):
+                fp = os.path.join(tmp, f"{i:04d}.png")
+                img = np.zeros((512, 512, 3), dtype=np.uint8)
+                cv2.circle(img, (180 + i * 4, 200), 14, (255, 255, 255), -1)
+                cv2.circle(img, (340 - i * 4, 260), 14, (180, 220, 255), -1)
+                cv2.imwrite(fp, img)
+                frames.append(fp)
+                rgb_cpu = torch.from_numpy(cv2.cvtColor(img, cv2.COLOR_BGR2RGB)).permute(2, 0, 1).unsqueeze(0).float() / 127.5 - 1.0
+                preloaded.append((rgb_cpu, None))
+
+            model = TAPNativeMiniSAM(use_events=False, use_edge_refiner=True)
+            model.eval()
+            runner = SharedTAPIRRunner(_MockTAPIR(), img_size=(512, 512))
+            inst_meta = {
+                "A": {"init_frame": 0, "init_points": np.array([[180.0, 200.0], [186.0, 200.0], [174.0, 200.0]], dtype=np.float32), "neg_points": None},
+                "B": {"init_frame": 0, "init_points": np.array([[340.0, 260.0], [346.0, 260.0], [334.0, 260.0]], dtype=np.float32), "neg_points": None},
+            }
+
+            for preset in ("full", "mask_first_indep"):
+                cfg = TrackerConfig.from_preset(preset)
+                ref_tr = run_tracker_clip(frames, 5, inst_meta, model, runner, torch.device("cpu"), config=cfg)
+                with AccelerationSession(model, runner, torch.device("cpu"), mode="eager_fast") as backend:
+                    fast_tr = run_tracker_clip(
+                        frames, 5, inst_meta, model, runner, torch.device("cpu"),
+                        config=cfg, accel=backend, preloaded_frames=preloaded,
+                    )
+                eq = compare_tracker_traces(ref_tr, fast_tr)
+                self.assertEqual(eq["active_agree"], 1.0)
+                self.assertEqual(eq["pt_vis_agree"], 1.0)
+                self.assertGreaterEqual(eq["mean_mask_iou"], 0.9999)
+                self.assertLessEqual(eq["max_pt_diff_px"], 1e-3)
+
+            # Verify static M_MAX_SLOTS memory padding produces identical MiniSAMHead logits as unpadded tokens
+            from tap_mini_sam.model import InstanceState, KalmanTracker2D, MultiScaleMemoryBank
+            from tap_mini_sam.tracker import _assemble_multi_other_memory
+
+            bank = MultiScaleMemoryBank()
+            bank.set_anchor(0, torch.randn(4, 256), torch.randn(3, 128), torch.randn(3, 256), 2.5, 1.0)
+            bank.push(1, torch.randn(4, 256), torch.randn(3, 128), torch.randn(3, 256), 2.6, 0.9)
+            kf = KalmanTracker2D()
+            kf.start(200.0, 200.0, 24.0, 18.0)
+            st = InstanceState(inst_id="A", state="ACTIVE", bank=bank, kf=kf, tapir_ctx=None, q0=np.zeros((3, 2), dtype=np.float32))
+            pos_p, neg_p = torch.randn(3, 96), torch.randn(4, 96)
+            m_unpad, p_unpad = _assemble_multi_other_memory(model, 0, [st], [pos_p], [neg_p], 2, torch.device("cpu"), include_others=False)
+            m_pad, p_pad = batched_assemble_memory(model, 0, [st], [pos_p], [neg_p], 2, torch.device("cpu"), include_others=False, pad_to=M_MAX_SLOTS)
+            self.assertEqual(tuple(m_pad.shape), (1, M_MAX_SLOTS, 96))
+            self.assertTrue(torch.allclose(m_unpad[0], m_pad[0, : m_unpad.shape[1]], atol=1e-5))
+            hi_t, lo_t, mkf_t = torch.randn(1, 128, 128, 128), torch.randn(1, 256, 64, 64), torch.rand(1, 1, 64, 64)
+            lg1, vl1 = model.mini_sam(hi_t, lo_t, m_unpad, m_kf=mkf_t, mem_key_padding_mask=p_unpad)
+            lg2, vl2 = model.mini_sam(hi_t, lo_t, m_pad, m_kf=mkf_t, mem_key_padding_mask=p_pad)
+            self.assertTrue(torch.allclose(lg1, lg2, atol=1e-5))
+            self.assertTrue(torch.allclose(vl1, vl2, atol=1e-5))
+
     def test_cli_help_entrypoints(self) -> None:
         repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        for mod in ("tap_mini_sam.train", "tap_mini_sam.eval_real", "tap_mini_sam.eval_sim"):
+        for mod in ("tap_mini_sam.train", "tap_mini_sam.eval_real", "tap_mini_sam.eval_sim", "tap_mini_sam.benchmark_speed"):
             res = subprocess.run(
                 [sys.executable, "-m", mod, "--help"],
                 cwd=repo_root,

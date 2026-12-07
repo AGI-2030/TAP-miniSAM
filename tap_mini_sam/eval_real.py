@@ -23,6 +23,7 @@ import cv2
 import numpy as np
 import torch
 
+from tap_mini_sam.accel import ACCEL_MODES, AccelerationSession
 from tap_mini_sam.data import (
     discover_real_windows,
     get_default_data_path,
@@ -195,6 +196,13 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--state-gated-relock", action="store_true", default=False)
     p.add_argument("--adaptive-zoom-gate", action="store_true", default=False)
     p.add_argument("--adaptive-neg-radius", action="store_true", default=False)
+    p.add_argument(
+        "--accel",
+        type=str,
+        default="none",
+        choices=list(ACCEL_MODES),
+        help="Optional lossless inference acceleration tier (default: none)",
+    )
     return p
 
 
@@ -230,106 +238,109 @@ def main(argv: Optional[List[str]] = None) -> None:
     summary_rows: List[Tuple[str, Dict[str, float], Dict[str, int]]] = []
     t0 = time.time()
 
-    for setting in args.settings:
-        out_json = os.path.join(args.out_dir, f"real_{args.tag}__{setting}.json")
-        if os.path.isfile(out_json) and not args.overwrite:
-            print(f"[eval_real] exists, skip: {out_json}", flush=True)
-            continue
+    with AccelerationSession(model, runner, device, mode=args.accel) as accel_backend:
+        for setting in args.settings:
+            out_json = os.path.join(args.out_dir, f"real_{args.tag}__{setting}.json")
+            if os.path.isfile(out_json) and not args.overwrite:
+                print(f"[eval_real] exists, skip: {out_json}", flush=True)
+                continue
 
-        recs: Dict[str, List[Dict[str, Any]]] = {sp: [] for sp in SPLITS}
-        paths: Dict[str, Dict[str, Dict[str, Any]]] = {sp: {} for sp in SPLITS}
-        cfg = (
-            None
-            if setting == "bare_tapir"
-            else TrackerConfig.from_preset(
-                setting,
-                state_gated_relock=args.state_gated_relock,
-                adaptive_zoom_gate=args.adaptive_zoom_gate,
-                adaptive_neg_radius=args.adaptive_neg_radius,
+            recs: Dict[str, List[Dict[str, Any]]] = {sp: [] for sp in SPLITS}
+            paths: Dict[str, Dict[str, Dict[str, Any]]] = {sp: {} for sp in SPLITS}
+            cfg = (
+                None
+                if setting == "bare_tapir"
+                else TrackerConfig.from_preset(
+                    setting,
+                    state_gated_relock=args.state_gated_relock,
+                    adaptive_zoom_gate=args.adaptive_zoom_gate,
+                    adaptive_neg_radius=args.adaptive_neg_radius,
+                )
             )
-        )
 
-        for sp in SPLITS:
-            for win in split_windows[sp]:
-                frame_paths = list_real_frame_paths(real_root, win)
-                gt = load_real_gt(os.path.join(real_root, "out", "labels", f"{win}.jsonl"))
-                masks_p = os.path.join(real_root, "out", "labels", f"{win}_masks.npz")
-                total_frames = min(len(frame_paths), len(gt))
-                inst_meta = parse_clip_instances(init_clips.get(win, {}), total_frames)
-                if not inst_meta or total_frames == 0:
-                    continue
+            for sp in SPLITS:
+                for win in split_windows[sp]:
+                    frame_paths = list_real_frame_paths(real_root, win)
+                    gt = load_real_gt(os.path.join(real_root, "out", "labels", f"{win}.jsonl"))
+                    masks_p = os.path.join(real_root, "out", "labels", f"{win}_masks.npz")
+                    total_frames = min(len(frame_paths), len(gt))
+                    inst_meta = parse_clip_instances(init_clips.get(win, {}), total_frames)
+                    if not inst_meta or total_frames == 0:
+                        continue
 
-                first = cv2.imread(frame_paths[0], cv2.IMREAD_COLOR)
-                img_hw = (first.shape[0], first.shape[1]) if first is not None else (512, 512)
-                if setting == "bare_tapir":
-                    tr = run_bare_tapir_clip(frame_paths, total_frames, inst_meta, runner, device)
-                else:
-                    assert model is not None
-                    tr = run_tracker_clip(
-                        frame_paths,
-                        total_frames,
-                        inst_meta,
-                        model,
-                        runner,
-                        device,
-                        config=cfg,
-                        real_root=real_root,
-                        win=win,
-                        events_root=args.events_root,
+                    first = cv2.imread(frame_paths[0], cv2.IMREAD_COLOR)
+                    img_hw = (first.shape[0], first.shape[1]) if first is not None else (512, 512)
+                    if setting == "bare_tapir":
+                        tr = run_bare_tapir_clip(frame_paths, total_frames, inst_meta, runner, device)
+                    else:
+                        assert model is not None
+                        tr = run_tracker_clip(
+                            frame_paths,
+                            total_frames,
+                            inst_meta,
+                            model,
+                            runner,
+                            device,
+                            config=cfg,
+                            real_root=real_root,
+                            win=win,
+                            events_root=args.events_root,
+                            accel=accel_backend,
+                        )
+
+                    packed = np.load(masks_p) if os.path.isfile(masks_p) else None
+                    try:
+                        sr, pa = score_and_scan_real_trace(
+                            win,
+                            total_frames,
+                            inst_meta,
+                            gt,
+                            packed,
+                            img_hw,
+                            tr,
+                            has_mask=(setting != "bare_tapir"),
+                            has_pts=True,
+                        )
+                    finally:
+                        if packed is not None:
+                            packed.close()
+                    recs[sp].append(sr)
+                    paths[sp][win] = pa
+                    print(
+                        f"[{args.tag} | {setting} | {sp}] {win:26s} strict={sr['clip_macro']['strict_idf1_50'] * 100:5.1f}%",
+                        flush=True,
                     )
 
-                packed = np.load(masks_p) if os.path.isfile(masks_p) else None
-                try:
-                    sr, pa = score_and_scan_real_trace(
-                        win,
-                        total_frames,
-                        inst_meta,
-                        gt,
-                        packed,
-                        img_hw,
-                        tr,
-                        has_mask=(setting != "bare_tapir"),
-                        has_pts=True,
-                    )
-                finally:
-                    if packed is not None:
-                        packed.close()
-                recs[sp].append(sr)
-                paths[sp][win] = pa
-                print(
-                    f"[{args.tag} | {setting} | {sp}] {win:26s} strict={sr['clip_macro']['strict_idf1_50'] * 100:5.1f}%",
-                    flush=True,
+            reps = {sp: aggregate_strict_report(sp, recs[sp]) for sp in SPLITS if recs[sp]}
+            if recs["test_single"] or recs["test_dual"]:
+                reps["test_all13"] = aggregate_strict_report("test_all13", recs["test_single"] + recs["test_dual"])
+
+            ptot = {sp: _sum_pathologies(paths[sp]) for sp in SPLITS}
+            ptot["test_all13"] = _sum_pathologies({**paths["test_single"], **paths["test_dual"]})
+
+            with open(out_json, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "tag": args.tag,
+                        "setting": setting,
+                        "ckpt": args.ckpt,
+                        "accel": args.accel,
+                        "splits": reps,
+                        "clips": recs,
+                        "pathology_clips": paths,
+                        "pathology_totals": ptot,
+                    },
+                    f,
+                    indent=2,
                 )
 
-        reps = {sp: aggregate_strict_report(sp, recs[sp]) for sp in SPLITS if recs[sp]}
-        if recs["test_single"] or recs["test_dual"]:
-            reps["test_all13"] = aggregate_strict_report("test_all13", recs["test_single"] + recs["test_dual"])
-
-        ptot = {sp: _sum_pathologies(paths[sp]) for sp in SPLITS}
-        ptot["test_all13"] = _sum_pathologies({**paths["test_single"], **paths["test_dual"]})
-
-        with open(out_json, "w", encoding="utf-8") as f:
-            json.dump(
-                {
-                    "tag": args.tag,
-                    "setting": setting,
-                    "ckpt": args.ckpt,
-                    "splits": reps,
-                    "clips": recs,
-                    "pathology_clips": paths,
-                    "pathology_totals": ptot,
-                },
-                f,
-                indent=2,
-            )
-
-        row_scores = {
-            k: float(reps[k]["overall"]["metrics"]["strict_idf1_50"]["mean"] * 100.0)
-            for k in ("dev", "test_single", "test_dual", "test_all13")
-            if k in reps and reps[k]["overall"]["metrics"].get("strict_idf1_50")
-        }
-        summary_rows.append((setting, row_scores, ptot["test_all13"]))
-        print(f"[eval_real] {args.tag} | {setting} -> {row_scores} ({time.time() - t0:.0f}s)", flush=True)
+            row_scores = {
+                k: float(reps[k]["overall"]["metrics"]["strict_idf1_50"]["mean"] * 100.0)
+                for k in ("dev", "test_single", "test_dual", "test_all13")
+                if k in reps and reps[k]["overall"]["metrics"].get("strict_idf1_50")
+            }
+            summary_rows.append((setting, row_scores, ptot["test_all13"]))
+            print(f"[eval_real] {args.tag} | {setting} -> {row_scores} ({time.time() - t0:.0f}s)", flush=True)
 
     if summary_rows:
         print("\n| Setting | test_all13 | test_single | test_dual | dev | Swaps | OOV FP | Speckles |")

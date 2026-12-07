@@ -123,6 +123,17 @@ python3 -m tap_mini_sam.eval_sim \
   --benchmark dual --ckpt /path/to/phase2_last.pt --tag full_model \
   --settings mask_first_indep full \
   --out-dir outputs/eval_sim_dual
+
+# Enable lossless torch.compile + CUDA Graph real-time acceleration during evaluation
+python3 -m tap_mini_sam.eval_real \
+  --ckpt /path/to/phase2_last.pt --tag full_model_fast \
+  --settings full --accel compile_cudagraph \
+  --out-dir outputs/eval_real_fast
+
+# Reproduce 5-tier single-GPU streaming & disk E2E latency benchmark + equivalence check
+python3 -m tap_mini_sam.benchmark_speed \
+  --ckpt /path/to/phase2_last.pt \
+  --out outputs/speed_benchmark.json
 ```
 
 ---
@@ -156,16 +167,29 @@ python3 -m tap_mini_sam.eval_sim \
 - **Simulated Multi-Instance Trade-Off**: On the **12-clip simulated dual-UAV benchmark** (`eval_sim --benchmark dual`), the 3-pillar tracker (`full`) improves StrictIDF1@50 from **`59.4%` (`mask_first_indep`) to `65.7%`** while cutting cross-target ID swaps from **`29%` to `11%`** (RGB-only: `55.0% -> 62.1%`). Conversely, applying the multi-instance Point-First tracker directly to the **35-clip heavily occluded single-UAV simulation** (`--protocol multi_tracker`) reduces OnBody/Relock from `91.3% / 61.2%` (`mask_first_indep`) to `77.8% / 34.1%`, because pure-RGB TAPIR points can latch onto foreground bushes/pillars during full occlusion and lock `M_kf` onto background clutter instead of releasing `M_kf = 0` for global event+memory re-acquisition.
 - **Opt-In Extensions**: To explore mitigations without altering any default benchmark numbers above, `eval_real` and `eval_sim` expose opt-in flags `--state-gated-relock` (skips pre-mask TAPIR when `OCCLUDED` in favor of `M_kf = 0` global search + constellation verification), `--adaptive-neg-radius` (scales click-only negative ring ceiling beyond 96 px for close-up targets), `--adaptive-zoom-gate`, and `--settings no_hard_guard`.
 
-### Single-GPU Runtime & Module Latency (NVIDIA A100-SXM4-40GB, `batch=1`)
+### Single-GPU Runtime, Lossless Acceleration & Module Latency (NVIDIA A100-SXM4-40GB, `batch=1`)
 
-End-to-end per-frame latency including disk frame/event I/O and CUDA synchronization (Full 0.83M model + `full` 3-pillar tracker):
+In unoptimized eager mode (`--accel none`), per-frame latency is dominated by Python/host-sync overhead inside frozen `BootsTAPIR`'s point-refinement step (`22–44 ms`) and per-frame disk JPEG/`.npy` decoding (`18–22 ms`), while our trainable `MiniSAMHead + PointPostHead` takes `< 5.5 ms` per instance. Enabling our lossless runtime acceleration (`--accel compile_cudagraph` in `tap_mini_sam/accel.py`: zero-sync TAPIR patches + batched `[1, 64, 96]` static memory slot encoding + `torch.compile` Triton fusion + explicit static `torch.cuda.CUDAGraph` replay) achieves **57.9–60.7 FPS single-UAV** and **38.1–39.0 FPS dual-UAV** real-time streaming inference on an idle single A100 (`torch 2.5.1+cu124`, `triton 3.1.0`, 3-run mean, Full 0.83M model):
 
-| Scenario | Frozen TAPIR Backbone (Shared 1×) | Frozen TAPIR Point Step | **`MiniSAMHead` (Ours)** | **`PointPostHead` (Ours)** | Unoptimized Python/I/O & Rules | End-to-End Latency (FPS) |
-|---|---:|---:|---:|---:|---:|---:|
-| **Single UAV** (`Q = 4`) | 13.1 ms | 22.4 ms | **4.7 ms** | **0.5 ms** | 23.9 ms | **64.6 ms/frame (15.5 FPS)** |
-| **Dual UAV** (`Q = 3, 1`) | 13.4 ms | 44.0 ms | **9.3 ms** | **1.0 ms** | 35.7 ms | **103.4 ms/frame (9.7 FPS)** |
+| Scenario & Tracker Mode | Unoptimized Eager (`none`)<br/>Streaming Core / Disk E2E | **`torch.compile` + CUDA Graph (`compile_cudagraph`)**<br/>**Streaming Core (Speedup)** | **`compile_cudagraph`**<br/>Disk I/O E2E | Numerical Equivalence vs. Eager `none` |
+|---|---:|---:|---:|---|
+| **Single UAV** (`Q = 4`, `full` 3-Pillar) | `49.0 ms` (20.4 FPS) / `73.2 ms` (13.7 FPS) | **`17.28 ms/frame` (57.9 FPS, 2.84×)** | `38.38 ms` (26.1 FPS) | `100%` active & vis agree, `0.9995` mask IoU, `0.005 px` pt diff |
+| **Single UAV** (`Q = 4`, `mask_first_indep`) | `49.0 ms` (20.4 FPS) / `71.2 ms` (14.1 FPS) | **`16.46 ms/frame` (60.7 FPS, 2.98×)** | `37.45 ms` (26.7 FPS) | `100%` active & vis agree, `0.9997` mask IoU, `0.005 px` pt diff |
+| **Dual UAV** (`Q = 3, 1`, `full` 3-Pillar) | `87.5 ms` (11.4 FPS) / `109.8 ms` (9.1 FPS) | **`26.25 ms/frame` (38.1 FPS, 3.33×)** | `45.88 ms` (21.8 FPS) | `100%` active & vis agree, `0.9997` mask IoU, `0.008 px` pt diff |
+| **Dual UAV** (`Q = 3, 1`, `mask_first_indep`) | `86.9 ms` (11.5 FPS) / `109.5 ms` (9.1 FPS) | **`25.62 ms/frame` (39.0 FPS, 3.39×)** | `46.33 ms` (21.6 FPS) | `100%` active & vis agree, `0.9999` mask IoU, `0.010 px` pt diff |
 
-Our trainable `MiniSAMHead + PointPostHead` modules add only **5.2 ms per instance**, and the 3-pillar multi-instance scheduling adds only **1–2 ms** over independent Mask-First rollout (`63.7 ms` single / `101.0 ms` dual).
+#### Per-Stage Streaming Latency Breakdown Before vs. After Acceleration (`full` 3-Pillar Tracker)
+
+| Pipeline Stage (CUDA-Synchronized Streaming RAM) | Single UAV Eager | **Single UAV Accelerated** | Dual UAV Eager | **Dual UAV Accelerated** |
+|---|---:|---:|---:|---:|
+| Frozen BootsTAPIR Backbone (Shared 1×/frame) | 11.7 ms | **7.1 ms** | 11.7 ms | **7.1 ms** |
+| Frozen BootsTAPIR Point Step | 22.0 ms | **2.0 ms (>10×)** | 44.2 ms | **4.2 ms (>10×)** |
+| **`MiniSAMHead` Mask & Visibility Decoder (Ours)** | 4.4 ms | **1.4 ms** | 8.9 ms | **2.8 ms** |
+| **`PointPostHead` Refinement + Box NMS (Ours)** | 0.7 ms | **0.3 ms** | 1.3 ms | **0.5 ms** |
+| Query MoE + Search Bias + `MaskFeatureFiLM` | 3.1 ms | **2.0 ms** | 6.2 ms | **3.9 ms** |
+| Memory Assembly + Bank Write + KF/3-Pillar Rules | 7.1 ms | **5.5 ms** | 15.2 ms | **8.7 ms** |
+
+*(In Disk E2E mode, sequential JPEG + `.npy` event disk reads add `17.8–21.6 ms/frame`, accounting for `39%–52%` of total wall time once GPU execution is compressed to `16.5–26.3 ms`.)*
 
 ---
 
@@ -174,15 +198,17 @@ Our trainable `MiniSAMHead + PointPostHead` modules add only **5.2 ms per instan
 ```text
 TAP-Native-Mini-SAM/
 ├── tap_mini_sam/
-│   ├── __init__.py     # Public API exports
-│   ├── model.py        # Core stateless modules, 0-param containers, SharedTAPIRRunner, strict checkpoint loader
-│   ├── utils.py        # Frozen BootsTAPIR loader, causal context & memory token assembly
-│   ├── data.py         # Real & simulation loaders, lazy env-var resolution, deterministic worker seeding
-│   ├── metrics.py      # Strict IDF1@50, Joint Strict Acc, ID-swap/speckle audit, built-in 6-metric sim scorer
-│   ├── tracker.py      # Causal online 3-pillar tracker + ablation presets + bare TAPIR baseline
-│   ├── train.py        # Curriculum trainer (Stage 1A -> 1B -> 2A/2B)
-│   ├── eval_real.py    # Real-shot evaluation CLI (dev / test_single / test_dual / test_all13)
-│   └── eval_sim.py     # Simulation evaluation CLI (35-clip single_relock & multi_tracker / 12-clip dual / valsky)
+│   ├── __init__.py        # Public API exports
+│   ├── model.py           # Core stateless modules, 0-param containers, SharedTAPIRRunner, strict checkpoint loader
+│   ├── accel.py           # Lossless runtime patcher, batched static memory, torch.compile + CUDA Graph backend
+│   ├── utils.py           # Frozen BootsTAPIR loader, causal context & memory token assembly
+│   ├── data.py            # Real & simulation loaders, lazy env-var resolution, deterministic worker seeding
+│   ├── metrics.py         # Strict IDF1@50, Joint Strict Acc, ID-swap/speckle audit, built-in 6-metric sim scorer
+│   ├── tracker.py         # Causal online 3-pillar tracker + ablation presets + bare TAPIR baseline
+│   ├── train.py           # Curriculum trainer (Stage 1A -> 1B -> 2A/2B)
+│   ├── eval_real.py       # Real-shot evaluation CLI (supports --accel compile_cudagraph)
+│   ├── eval_sim.py        # Simulation evaluation CLI (35-clip single_relock & multi_tracker / 12-clip dual / valsky)
+│   └── benchmark_speed.py # 5-tier streaming & disk E2E latency profiler + numerical equivalence verifier
 ├── scripts/
 │   ├── train_ablations.sh
 │   └── eval_ablations.sh

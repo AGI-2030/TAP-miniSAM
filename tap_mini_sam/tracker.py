@@ -30,6 +30,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from tap_mini_sam.accel import AcceleratedBackend
 from tap_mini_sam.data import box_from_mask, load_events_frame, purify_mask_128, resolve_real_events_path
 from tap_mini_sam.metrics import box_iou_xyxy, deterministic_click_only_negatives
 from tap_mini_sam.model import (
@@ -326,6 +327,8 @@ def run_tracker_clip(
     win: Optional[str] = None,
     events_root: Optional[str] = None,
     events_path: Optional[str] = None,
+    accel: Optional[AcceleratedBackend] = None,
+    preloaded_frames: Optional[Sequence[Tuple[torch.Tensor, Optional[torch.Tensor]]]] = None,
 ) -> Dict[int, Dict[Any, Dict[str, Any]]]:
     """Run causal online multi-instance point tracking and segmentation on a clip."""
     cfg = config or TrackerConfig()
@@ -335,7 +338,7 @@ def run_tracker_clip(
     N = len(active_ids)
 
     ev_mmap = None
-    if model.mini_sam.use_events:
+    if preloaded_frames is None and model.mini_sam.use_events:
         ev_p = events_path
         if ev_p is None and frame_paths:
             fdir = os.path.dirname(os.path.abspath(frame_paths[0]))
@@ -348,6 +351,34 @@ def run_tracker_clip(
                 ev_mmap = np.load(ev_p, mmap_mode="r")
             except Exception:
                 ev_mmap = None
+
+    def _call_extract(rgb_in: torch.Tensor):
+        return accel.extract_grids(rgb_in) if accel is not None else runner.extract_grids(rgb_in)
+
+    def _call_assemble(loc_idx: int, v_insts: Sequence[InstanceState], v_pos: Sequence[torch.Tensor], v_neg: Sequence[torch.Tensor], f_idx: int, inc_others: bool):
+        if accel is not None:
+            return accel.assemble_memory(loc_idx, v_insts, v_pos, v_neg, f_idx, include_others=inc_others)
+        return _assemble_multi_other_memory(model, loc_idx, v_insts, v_pos, v_neg, f_idx, device, include_others=inc_others)
+
+    def _call_minisam(h_in: torch.Tensor, l_in: torch.Tensor, m_in: torch.Tensor, mk_in: torch.Tensor, ev_in: Optional[torch.Tensor], pm_in: torch.Tensor):
+        if accel is not None:
+            return accel.mini_sam(h_in, l_in, m_in, mk_in, ev_in, pm_in)
+        return model.mini_sam(h_in, l_in, m_in, m_kf=mk_in, events=ev_in, mem_key_padding_mask=pm_in)
+
+    def _call_modulate(g_in: Any, m_tap_in: torch.Tensor):
+        if model.film is None:
+            return g_in
+        return accel.modulate_grids(g_in, m_tap_in) if accel is not None else model.film.modulate_grids(g_in, m_tap_in)
+
+    def _call_tapir(g_in: Any, qh_in: torch.Tensor, ql_in: torch.Tensor, ctx_in: Any, sb32_in: Optional[torch.Tensor], bqf_in: Any):
+        if accel is not None:
+            return accel.step_tapir(g_in, qh_in, ql_in, ctx_in, soft_bias_32=sb32_in, base_query_features=bqf_in)
+        return runner.step_tapir(g_in, qh_in, ql_in, ctx_in, soft_bias_32=sb32_in, base_query_features=bqf_in)
+
+    def _call_post(h_in: torch.Tensor, m_in: torch.Tensor, p_in: torch.Tensor, o_in: torch.Tensor, e_in: torch.Tensor, v_in: torch.Tensor):
+        if accel is not None:
+            return accel.post_head(h_in, m_in, p_in, o_in, e_in, v_in)
+        return model.post_head(h_in, m_in, p_in, o_in, e_in, v_in)
 
     instances: List[Optional[InstanceState]] = [None] * N
     pos_prompts: List[Optional[torch.Tensor]] = [None] * N
@@ -363,14 +394,19 @@ def run_tracker_clip(
     trace: Dict[int, Dict[Any, Dict[str, Any]]] = {}
 
     for fi in range(start_f, total_frames):
-        rgb = _read_rgb_512(frame_paths[fi])
-        rgb_t = torch.from_numpy(rgb).permute(2, 0, 1).unsqueeze(0).float().to(device) / 127.5 - 1.0
-        ev_t = (
-            torch.from_numpy(load_events_frame(ev_mmap, fi, out_size=128)).unsqueeze(0).to(device)
-            if model.mini_sam.use_events
-            else None
-        )
-        grids_t, hires_t, lowres_t = runner.extract_grids(rgb_t)
+        if preloaded_frames is not None:
+            rgb_cpu, ev_cpu = preloaded_frames[fi]
+            rgb_t = rgb_cpu.to(device, non_blocking=True)
+            ev_t = ev_cpu.to(device, non_blocking=True) if (ev_cpu is not None and model.mini_sam.use_events) else None
+        else:
+            rgb = _read_rgb_512(frame_paths[fi])
+            rgb_t = torch.from_numpy(rgb).permute(2, 0, 1).unsqueeze(0).float().to(device) / 127.5 - 1.0
+            ev_t = (
+                torch.from_numpy(load_events_frame(ev_mmap, fi, out_size=128)).unsqueeze(0).to(device)
+                if model.mini_sam.use_events
+                else None
+            )
+        grids_t, hires_t, lowres_t = _call_extract(rgb_t)
         trace[fi] = {}
 
         live_idx = [i for i, inst in enumerate(instances) if inst is not None and inst.state != "TERMINATED"]
@@ -393,10 +429,8 @@ def run_tracker_clip(
                         if prev_st == "OCCLUDED"
                         else inst.kf.motion_prior_map((64, 64), side=512.0, device=device)
                     )
-                    mem_tok, pad_m = _assemble_multi_other_memory(
-                        model, loc_i, valid_insts, valid_pos, valid_neg, fi, device, include_others=False
-                    )
-                    mlogit, vlogit = model.mini_sam(hires_t, lowres_t, mem_tok, m_kf=m_kf, events=ev_t, mem_key_padding_mask=pad_m)
+                    mem_tok, pad_m = _call_assemble(loc_i, valid_insts, valid_pos, valid_neg, fi, inc_others=False)
+                    mlogit, vlogit = _call_minisam(hires_t, lowres_t, mem_tok, m_kf, ev_t, pad_m)
                     m_prob, v_prob = torch.sigmoid(mlogit), torch.sigmoid(vlogit)
                     v_score = float(v_prob.item())
                     ref_c = None if prev_st == "OCCLUDED" else (float(inst.kf.x[0]), float(inst.kf.x[1]))
@@ -433,11 +467,11 @@ def run_tracker_clip(
                         model, inst, q_hi0_list[g_i], q_lo0_list[g_i], fi, mask_log_scale(m_tap), device  # type: ignore[arg-type]
                     )
                     sb32 = TAPNativeMiniSAM.mask_to_search_bias(m_tap, model.query_fusion.get_lam()) if is_act else None
-                    s_grids = model.film.modulate_grids(grids_t, m_tap) if (is_act and model.film is not None) else grids_t
-                    p_xy, occ_l, exp_d, inst.tapir_ctx = runner.step_tapir(
-                        s_grids, qh_in, ql_in, inst.tapir_ctx, soft_bias_32=sb32, base_query_features=base_qf_list[g_i]
+                    s_grids = _call_modulate(grids_t, m_tap) if is_act else grids_t
+                    p_xy, occ_l, exp_d, inst.tapir_ctx = _call_tapir(
+                        s_grids, qh_in, ql_in, inst.tapir_ctx, sb32, base_qf_list[g_i]
                     )
-                    p_ref, vis_cal_l = model.post_head(hires_t, m_tap, p_xy, occ_l, exp_d, v_prob)
+                    p_ref, vis_cal_l = _call_post(hires_t, m_tap, p_xy, occ_l, exp_d, v_prob)
                     pts_np, cal_np = p_ref.squeeze(0).cpu().numpy(), torch.sigmoid(vis_cal_l).squeeze(0).cpu().numpy()
 
                     if is_act and v_score >= 0.55 and int((clean_np >= 0.35).sum()) >= 3:
@@ -510,14 +544,14 @@ def run_tracker_clip(
                         if use_prev
                         else None
                     )
-                    s_grids = model.film.modulate_grids(grids_t, inst.last_mask) if (use_prev and model.film is not None) else grids_t
+                    s_grids = _call_modulate(grids_t, inst.last_mask) if use_prev else grids_t
                     ctx_in = (
                         init_causal_ctx(runner, Q, 1, n_lvls_list[g_i], device)
                         if ((not use_prev) and prev_st_m[g_i] == "OCCLUDED" and inst.occ_streak >= 3)
                         else inst.tapir_ctx
                     )
-                    p_xy_t, occ_l, exp_d, inst.tapir_ctx = runner.step_tapir(
-                        s_grids, qh_in, ql_in, ctx_in, soft_bias_32=sb32, base_query_features=base_qf_list[g_i]
+                    p_xy_t, occ_l, exp_d, inst.tapir_ctx = _call_tapir(
+                        s_grids, qh_in, ql_in, ctx_in, sb32, base_qf_list[g_i]
                     )
                     p_xy_np = p_xy_t.squeeze(0).cpu().numpy()
                     tap_c = ((1.0 - torch.sigmoid(occ_l.squeeze(0))) * (1.0 - torch.sigmoid(exp_d.squeeze(0)))).cpu().numpy()
@@ -625,10 +659,10 @@ def run_tracker_clip(
                     else:
                         m_kf = torch.zeros((1, 1, 64, 64), dtype=torch.float32, device=device)
 
-                    mem_tok, pad_m = _assemble_multi_other_memory(
-                        model, loc_i, valid_insts, valid_pos, valid_neg, fi, device, include_others=cfg.use_soft_exclusion
+                    mem_tok, pad_m = _call_assemble(
+                        loc_i, valid_insts, valid_pos, valid_neg, fi, inc_others=cfg.use_soft_exclusion
                     )
-                    mlogit, vlogit = model.mini_sam(hires_t, lowres_t, mem_tok, m_kf=m_kf, events=ev_t, mem_key_padding_mask=pad_m)
+                    mlogit, vlogit = _call_minisam(hires_t, lowres_t, mem_tok, m_kf, ev_t, pad_m)
                     mlogit = _apply_suppress_boxes(mlogit, suppress_boxes[g_i])
                     v_p = torch.sigmoid(vlogit)
                     v_sc = float(v_p.item())
@@ -639,13 +673,13 @@ def run_tracker_clip(
                         clean_raw = purify_mask_128(mp_raw.squeeze().cpu().numpy(), side=512, thr=0.35, ref_xy=None)
                         if not (eff_raw >= cfg.tau_vis and int((clean_raw >= 0.35).sum()) >= 2):
                             fresh_ctx = init_causal_ctx(runner, Q, 1, n_lvls_list[g_i], device)
-                            p_g, occ_g, exp_g, fresh_next_ctx = runner.step_tapir(
+                            p_g, occ_g, exp_g, fresh_next_ctx = _call_tapir(
                                 grids_t,
                                 q_hi0_list[g_i],  # type: ignore[arg-type]
                                 q_lo0_list[g_i],  # type: ignore[arg-type]
                                 fresh_ctx,
-                                soft_bias_32=None,
-                                base_query_features=base_qf_list[g_i],
+                                None,
+                                base_qf_list[g_i],
                             )
                             p_g_np = p_g.squeeze(0).cpu().numpy()
                             tap_cg = ((1.0 - torch.sigmoid(occ_g.squeeze(0))) * (1.0 - torch.sigmoid(exp_g.squeeze(0)))).cpu().numpy()
@@ -662,8 +696,8 @@ def run_tracker_clip(
                                 cx_c, cy_c, _ = cand
                                 sigma_c = min(max(0.9 * cand_scale, 14.0), 48.0)
                                 m_kf_cand = _gaussian_prior_map(cx_c, cy_c, sigma_c, (64, 64), 512.0, device)
-                                ml_c, vl_c = model.mini_sam(
-                                    hires_t, lowres_t, mem_tok, m_kf=m_kf_cand, events=ev_t, mem_key_padding_mask=pad_m
+                                ml_c, vl_c = _call_minisam(
+                                    hires_t, lowres_t, mem_tok, m_kf_cand, ev_t, pad_m
                                 )
                                 ml_c = _apply_suppress_boxes(ml_c, suppress_boxes[g_i])
                                 mp_c = torch.sigmoid(ml_c)
@@ -773,19 +807,19 @@ def run_tracker_clip(
                             model, inst, q_hi0_list[g_i], q_lo0_list[g_i], fi, mask_log_scale(m_tap), device  # type: ignore[arg-type]
                         )
                         sb32 = TAPNativeMiniSAM.mask_to_search_bias(m_clean_t, model.query_fusion.get_lam()) if is_act else None
-                        s_grids = model.film.modulate_grids(grids_t, m_clean_t) if (is_act and model.film is not None) else grids_t
-                        p_xy_t, occ_l, exp_d, inst.tapir_ctx = runner.step_tapir(
+                        s_grids = _call_modulate(grids_t, m_clean_t) if is_act else grids_t
+                        p_xy_t, occ_l, exp_d, inst.tapir_ctx = _call_tapir(
                             s_grids,
                             qh_in,
                             ql_in,
                             init_causal_ctx(runner, Q, 1, n_lvls_list[g_i], device),
-                            soft_bias_32=sb32,
-                            base_query_features=base_qf_list[g_i],
+                            sb32,
+                            base_qf_list[g_i],
                         )
                         tap_c = ((1.0 - torch.sigmoid(occ_l.squeeze(0))) * (1.0 - torch.sigmoid(exp_d.squeeze(0)))).cpu().numpy()
                         ts_i = {"p_xy_t": p_xy_t, "occ_l": occ_l, "exp_d": exp_d, "tap_c": tap_c}
 
-                    p_ref, vis_cal_l = model.post_head(
+                    p_ref, vis_cal_l = _call_post(
                         hires_t, m_clean_t if is_act else m_prob, ts_i["p_xy_t"], ts_i["occ_l"], ts_i["exp_d"], v_prob
                     )
                     pts_np, cal_np = p_ref.squeeze(0).cpu().numpy(), torch.sigmoid(vis_cal_l).squeeze(0).cpu().numpy()

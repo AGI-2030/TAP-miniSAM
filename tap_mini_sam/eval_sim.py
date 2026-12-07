@@ -28,6 +28,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from tap_mini_sam.accel import ACCEL_MODES, AccelerationSession
 from tap_mini_sam.data import (
     NUM_SEMANTIC_KPS,
     OFFICIAL_KEYPOINT_INDICES,
@@ -645,49 +646,52 @@ def run_single_benchmark(args: argparse.Namespace, model, runner: SharedTAPIRRun
         return
 
     # Protocol 2: Click-only multi-instance tracker (`multi_tracker`) across `--settings`
-    for setting in args.settings:
-        out_root = os.path.join(args.out_dir, f"sim_single_{args.tag}__{setting}")
-        preds = os.path.join(out_root, "preds")
-        os.makedirs(preds, exist_ok=True)
-        cfg = (
-            None
-            if setting == "bare_tapir"
-            else TrackerConfig.from_preset(
-                setting,
-                state_gated_relock=args.state_gated_relock,
-                adaptive_zoom_gate=args.adaptive_zoom_gate,
-                adaptive_neg_radius=args.adaptive_neg_radius,
-                tau_vis=args.tau_vis,
-                tau_low=args.tau_low,
-                n_oov=args.n_oov,
-                n_max_occ=args.n_max_occ,
+    with AccelerationSession(model, runner, device, mode=args.accel) as accel_backend:
+        for setting in args.settings:
+            out_root = os.path.join(args.out_dir, f"sim_single_{args.tag}__{setting}")
+            preds = os.path.join(out_root, "preds")
+            os.makedirs(preds, exist_ok=True)
+            cfg = (
+                None
+                if setting == "bare_tapir"
+                else TrackerConfig.from_preset(
+                    setting,
+                    state_gated_relock=args.state_gated_relock,
+                    adaptive_zoom_gate=args.adaptive_zoom_gate,
+                    adaptive_neg_radius=args.adaptive_neg_radius,
+                    tau_vis=args.tau_vis,
+                    tau_low=args.tau_low,
+                    n_oov=args.n_oov,
+                    n_max_occ=args.n_max_occ,
+                )
             )
-        )
 
-        clip_stats = []
-        ours_scores = []
-        tot_t, tot_f = 0.0, 0
-        for idx, cname in enumerate(clips, 1):
-            seg = os.path.join(test_dir, cname)
-            short = cname.split("__")[0]
-            gt_records = load_sim_gt(seg)
-            T = len(gt_records)
-            if T == 0:
-                continue
-            init_idx, query, truth, hidden, gt_box, vis_frac, names = _get_keypoint_queries(gt_records, seg)
-            frame_paths = [find_sim_rgb_path(seg, fi) or "" for fi in range(T)]
-            evp = resolve_sim_events_path(events_dir, seg) if (model is not None and model.use_events) else None
-            inst_meta = {"A": {"init_frame": int(init_idx), "init_points": np.asarray(query, np.float32), "neg_points": None}}
+            clip_stats = []
+            ours_scores = []
+            tot_t, tot_f = 0.0, 0
+            for idx, cname in enumerate(clips, 1):
+                seg = os.path.join(test_dir, cname)
+                short = cname.split("__")[0]
+                gt_records = load_sim_gt(seg)
+                T = len(gt_records)
+                if T == 0:
+                    continue
+                init_idx, query, truth, hidden, gt_box, vis_frac, names = _get_keypoint_queries(gt_records, seg)
+                frame_paths = [find_sim_rgb_path(seg, fi) or "" for fi in range(T)]
+                evp = resolve_sim_events_path(events_dir, seg) if (model is not None and model.use_events) else None
+                inst_meta = {"A": {"init_frame": int(init_idx), "init_points": np.asarray(query, np.float32), "neg_points": None}}
 
-            if device.type == "cuda":
-                torch.cuda.synchronize()
-            t0 = time.perf_counter()
-            plain_tr = run_bare_tapir_clip(frame_paths, T, inst_meta, runner, device)
-            if setting == "bare_tapir":
-                tr = plain_tr
-            else:
-                assert model is not None
-                tr = run_tracker_clip(frame_paths, T, inst_meta, model, runner, device, config=cfg, events_path=evp)
+                if device.type == "cuda":
+                    torch.cuda.synchronize()
+                t0 = time.perf_counter()
+                plain_tr = run_bare_tapir_clip(frame_paths, T, inst_meta, runner, device)
+                if setting == "bare_tapir":
+                    tr = plain_tr
+                else:
+                    assert model is not None
+                    tr = run_tracker_clip(
+                        frame_paths, T, inst_meta, model, runner, device, config=cfg, events_path=evp, accel=accel_backend
+                    )
             if device.type == "cuda":
                 torch.cuda.synchronize()
             dt = time.perf_counter() - t0
@@ -770,33 +774,34 @@ def run_single_benchmark(args: argparse.Namespace, model, runner: SharedTAPIRRun
             )
             print(f"[eval_sim multi_tracker {setting}] {idx:02d}/{len(clips)} {short} held={held.mean():.2f}", flush=True)
 
-        agg_ours = aggregate_sim_single_scores(ours_scores)
-        summary = {
-            "tag": args.tag,
-            "protocol": "multi_tracker",
-            "setting": setting,
-            "num_clips": len(clip_stats),
-            "fps": float(tot_f / max(tot_t, 1e-6)),
-            "ours": agg_ours,
-            "mean_mask_iou": (
-                float(np.mean([c["mean_mask_iou"] for c in clip_stats if c["mean_mask_iou"] is not None]))
-                if any(c["mean_mask_iou"] is not None for c in clip_stats)
-                else None
-            ),
-            "mean_occ_fp_rate": (
-                float(np.mean([c["occ_fp_rate"] for c in clip_stats if c["occ_fp_rate"] is not None]))
-                if any(c["occ_fp_rate"] is not None for c in clip_stats)
-                else 0.0
-            ),
-            "clips": clip_stats,
-        }
-        with open(os.path.join(out_root, "summary.json"), "w", encoding="utf-8") as f:
-            json.dump(summary, f, indent=2)
-        print(f"[eval_sim multi_tracker {setting}] {_format_6metrics(agg_ours)}", flush=True)
+            agg_ours = aggregate_sim_single_scores(ours_scores)
+            summary = {
+                "tag": args.tag,
+                "protocol": "multi_tracker",
+                "setting": setting,
+                "accel": args.accel,
+                "num_clips": len(clip_stats),
+                "fps": float(tot_f / max(tot_t, 1e-6)),
+                "ours": agg_ours,
+                "mean_mask_iou": (
+                    float(np.mean([c["mean_mask_iou"] for c in clip_stats if c["mean_mask_iou"] is not None]))
+                    if any(c["mean_mask_iou"] is not None for c in clip_stats)
+                    else None
+                ),
+                "mean_occ_fp_rate": (
+                    float(np.mean([c["occ_fp_rate"] for c in clip_stats if c["occ_fp_rate"] is not None]))
+                    if any(c["occ_fp_rate"] is not None for c in clip_stats)
+                    else 0.0
+                ),
+                "clips": clip_stats,
+            }
+            with open(os.path.join(out_root, "summary.json"), "w", encoding="utf-8") as f:
+                json.dump(summary, f, indent=2)
+            print(f"[eval_sim multi_tracker {setting}] {_format_6metrics(agg_ours)}", flush=True)
 
-        if args.scorer_py and os.path.isfile(args.scorer_py) and prod_dir:
-            score_json = os.path.join(out_root, "score.json")
-            subprocess.run([sys.executable, "-u", args.scorer_py, preds, prod_dir, score_json], check=True)
+            if args.scorer_py and os.path.isfile(args.scorer_py) and prod_dir:
+                score_json = os.path.join(out_root, "score.json")
+                subprocess.run([sys.executable, "-u", args.scorer_py, preds, prod_dir, score_json], check=True)
 
 
 def _dual_items(dual_root: Optional[str], events_dir: Optional[str]) -> List[Dict[str, Any]]:
@@ -959,65 +964,69 @@ def run_strict_sim_benchmark(
     device: torch.device,
 ) -> None:
     out_json = os.path.join(args.out_dir, f"{benchmark_name}_{args.tag}.json")
-    doc: Dict[str, Any] = {"tag": args.tag, "clips_used": [it["pref"] for it in items]}
-    for setting in args.settings:
-        recs = []
-        t0, nf = time.time(), 0
-        cfg = (
-            None
-            if setting == "bare_tapir"
-            else TrackerConfig.from_preset(
-                setting,
-                state_gated_relock=args.state_gated_relock,
-                adaptive_zoom_gate=args.adaptive_zoom_gate,
-                adaptive_neg_radius=args.adaptive_neg_radius,
+    doc: Dict[str, Any] = {"tag": args.tag, "accel": args.accel, "clips_used": [it["pref"] for it in items]}
+    with AccelerationSession(model, runner, device, mode=args.accel) as accel_backend:
+        for setting in args.settings:
+            recs = []
+            t0, nf = time.time(), 0
+            cfg = (
+                None
+                if setting == "bare_tapir"
+                else TrackerConfig.from_preset(
+                    setting,
+                    state_gated_relock=args.state_gated_relock,
+                    adaptive_zoom_gate=args.adaptive_zoom_gate,
+                    adaptive_neg_radius=args.adaptive_neg_radius,
+                )
             )
-        )
-        for it in items:
-            meta = it["inst_meta"]
-            if not meta:
-                continue
-            if setting == "bare_tapir":
-                tr = run_bare_tapir_clip(it["frame_paths"], it["T"], meta, runner, device)
-            else:
-                tr = run_tracker_clip(it["frame_paths"], it["T"], meta, model, runner, device, config=cfg, events_path=it["evp"])
-            label = f"dualclutter_{it['pref']}" if len(meta) >= 2 else f"single_{it['pref']}"
-            acc = StrictClipAccumulator(win=label, total_frames=it["T"], inst_meta=meta)
-            s0 = min(m["init_frame"] for m in meta.values())
-            for fi in range(s0 + 1, it["T"]):
-                gtd = _depth_ordered_gt(it, fi)
-                pd = {}
-                for iid, m in meta.items():
-                    if fi <= m["init_frame"]:
-                        continue
-                    r = tr.get(fi, {}).get(iid)
-                    pd[iid] = (
-                        {
-                            "is_active": False,
-                            "pred_mask_128": np.zeros((128, 128), np.float32) if setting != "bare_tapir" else None,
-                            "pred_box_512": np.zeros((4,), np.float32),
-                            "pred_pts_512": np.zeros_like(m["init_points"]),
-                            "pred_pts_vis": np.zeros((len(m["init_points"]),), bool),
-                        }
-                        if r is None
-                        else {
-                            "is_active": bool(r.get("is_active", False)),
-                            "pred_mask_128": r.get("mask_128"),
-                            "pred_box_512": r.get("box_512"),
-                            "pred_pts_512": r.get("pts_512"),
-                            "pred_pts_vis": r.get("pts_vis"),
-                        }
+            for it in items:
+                meta = it["inst_meta"]
+                if not meta:
+                    continue
+                if setting == "bare_tapir":
+                    tr = run_bare_tapir_clip(it["frame_paths"], it["T"], meta, runner, device)
+                else:
+                    tr = run_tracker_clip(
+                        it["frame_paths"], it["T"], meta, model, runner, device,
+                        config=cfg, events_path=it["evp"], accel=accel_backend,
                     )
-                acc.step_clip_frame(fi, gtd, pd)
-            res = acc.summarize()
-            res["orig_pref"] = it["pref"]
-            recs.append(res)
-            nf += it["T"] - s0
-            print(f"[eval_sim {benchmark_name} {setting}] {it['pref']} strict={res['clip_macro']['strict_idf1_50'] * 100:5.1f}%", flush=True)
-        doc[setting] = aggregate_strict_report(benchmark_name, recs)
-        doc[setting + "_clips"] = recs
-        m = doc[setting]["overall"]["metrics"]["strict_idf1_50"]["mean"]
-        print(f"[eval_sim {benchmark_name} {setting}] overall strict={m * 100:.1f}% ({nf / max(time.time() - t0, 1e-6):.1f} f/s)", flush=True)
+                label = f"dualclutter_{it['pref']}" if len(meta) >= 2 else f"single_{it['pref']}"
+                acc = StrictClipAccumulator(win=label, total_frames=it["T"], inst_meta=meta)
+                s0 = min(m["init_frame"] for m in meta.values())
+                for fi in range(s0 + 1, it["T"]):
+                    gtd = _depth_ordered_gt(it, fi)
+                    pd = {}
+                    for iid, m in meta.items():
+                        if fi <= m["init_frame"]:
+                            continue
+                        r = tr.get(fi, {}).get(iid)
+                        pd[iid] = (
+                            {
+                                "is_active": False,
+                                "pred_mask_128": np.zeros((128, 128), np.float32) if setting != "bare_tapir" else None,
+                                "pred_box_512": np.zeros((4,), np.float32),
+                                "pred_pts_512": np.zeros_like(m["init_points"]),
+                                "pred_pts_vis": np.zeros((len(m["init_points"]),), bool),
+                            }
+                            if r is None
+                            else {
+                                "is_active": bool(r.get("is_active", False)),
+                                "pred_mask_128": r.get("mask_128"),
+                                "pred_box_512": r.get("box_512"),
+                                "pred_pts_512": r.get("pts_512"),
+                                "pred_pts_vis": r.get("pts_vis"),
+                            }
+                        )
+                    acc.step_clip_frame(fi, gtd, pd)
+                res = acc.summarize()
+                res["orig_pref"] = it["pref"]
+                recs.append(res)
+                nf += it["T"] - s0
+                print(f"[eval_sim {benchmark_name} {setting}] {it['pref']} strict={res['clip_macro']['strict_idf1_50'] * 100:5.1f}%", flush=True)
+            doc[setting] = aggregate_strict_report(benchmark_name, recs)
+            doc[setting + "_clips"] = recs
+            m = doc[setting]["overall"]["metrics"]["strict_idf1_50"]["mean"]
+            print(f"[eval_sim {benchmark_name} {setting}] overall strict={m * 100:.1f}% ({nf / max(time.time() - t0, 1e-6):.1f} f/s)", flush=True)
     with open(out_json, "w", encoding="utf-8") as f:
         json.dump(doc, f, indent=2)
 
@@ -1062,6 +1071,13 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--state-gated-relock", action="store_true", default=False)
     p.add_argument("--adaptive-zoom-gate", action="store_true", default=False)
     p.add_argument("--adaptive-neg-radius", action="store_true", default=False)
+    p.add_argument(
+        "--accel",
+        type=str,
+        default="none",
+        choices=list(ACCEL_MODES),
+        help="Optional lossless inference acceleration tier (default: none)",
+    )
     return p
 
 

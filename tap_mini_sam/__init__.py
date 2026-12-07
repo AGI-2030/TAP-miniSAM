@@ -2,6 +2,14 @@
 
 from __future__ import annotations
 
+from tap_mini_sam.accel import (
+    ACCEL_MODES,
+    M_MAX_SLOTS,
+    AcceleratedBackend,
+    AccelerationSession,
+    RuntimePatcher,
+    batched_assemble_memory,
+)
 from tap_mini_sam.model import (
     DualScaleEventStem,
     HiResBoundaryRefiner,
@@ -24,10 +32,14 @@ from tap_mini_sam.model import (
 from tap_mini_sam.utils import load_frozen_tapir
 
 __all__ = [
+    "ACCEL_MODES",
+    "AcceleratedBackend",
+    "AccelerationSession",
     "DualScaleEventStem",
     "HiResBoundaryRefiner",
     "InstanceState",
     "KalmanTracker2D",
+    "M_MAX_SLOTS",
     "MaskFeatureFiLM",
     "MemorySlot",
     "MiniSAMHead",
@@ -35,8 +47,10 @@ __all__ = [
     "MultiScaleMemoryBank",
     "PointPostHead",
     "ResBlock",
+    "RuntimePatcher",
     "SharedTAPIRRunner",
     "TAPNativeMiniSAM",
+    "batched_assemble_memory",
     "competitive_mask_softmax",
     "instances_in_crossing_zone",
     "load_checkpoint",
