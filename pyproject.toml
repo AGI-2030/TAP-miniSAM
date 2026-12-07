@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tap-native-mini-sam"
+version = "1.0.0"
+description = "Causal online small-UAV point tracking and instance segmentation built on frozen BootsTAPIR"
+readme = "README.md"
+license = {file = "LICENSE"}
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.1",
+    "numpy>=1.24",
+    "opencv-python>=4.8",
+]
+
+[tool.setuptools.packages.find]
+include = ["tap_mini_sam*"]
